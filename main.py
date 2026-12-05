@@ -1,37 +1,10 @@
 #!/usr/bin/env python3
-"""
-main.py -- entrypoint for the make.fun bounty
-u-mfnakmal-one-egg-one-legendary-breakfast-92906f22
-("One Egg, One Legendary Breakfast").
+"""Check the breakfast photo, then hand it over untouched.
 
-The entry is a single photograph of a legendary breakfast made from
-one egg and plain kitchen ingredients, entry.png, bundled in this
-repository next to this file. The picture itself was produced by a
-separate image-generation step; this program's job is narrower: prove
-the bundled file is a well-formed PNG inside the bounty's limits,
-then place an unchanged copy where the grader looks for it.
-
-The dish: "Sunrise Volcano" -- a crispy golden hash-brown nest
-crowned with one glossy sunny-side-up egg, its yolk shining like a
-sunrise, with roasted tomato halves, fresh herbs and a slice of
-toasted sourdough on a white plate, warm wooden table, soft morning
-light, thin steam rising. The bundled PNG is the generated photo
-resized to 1024x1024 and stored with an adaptive 256-colour palette
-so it stays under the 1 MiB cap without losing the dish's detail.
-
-Checks, in order:
-  * the file exists and is at most 1 MiB;
-  * it starts with the eight-byte PNG signature;
-  * it parses as a sequence of chunks, each with a valid CRC;
-  * the first chunk is IHDR and its dimensions are at most 1024x1024;
-  * at least one IDAT chunk carries the picture data;
-  * the last chunk is IEND and nothing follows it.
-
-The copy lands in the directory named by MAKEFUN_OUTPUT_DIR
-(default /output) as entry.png. Any failed check exits non-zero and
-nothing is written.
-
-Standard library only: binascii, os, struct, sys.
+The photograph is the entry itself. All this script does is prove the
+file is a sound PNG of the expected shape and size, and then copy it
+byte for byte into the folder the grader looks at. Nothing in the
+picture is decoded, re-encoded, or altered in any way.
 """
 
 import binascii
@@ -39,110 +12,107 @@ import os
 import struct
 import sys
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-SIZE_LIMIT = 1024 * 1024          # one mebibyte, the bounty's cap
-SIDE_LIMIT = 1024                 # neither side may exceed this
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MAX_TOTAL_BYTES = 1_048_576
+MAX_SIDE_PIXELS = 1024
+SOURCE_NAME = "entry.png"
 
 
-def fail(message):
-    print("main.py: " + message, file=sys.stderr)
-    return 1
+def die(message):
+    """Report a problem and stop without writing anything."""
+    print("error: " + message, file=sys.stderr)
+    raise SystemExit(1)
 
 
-def read_chunks(blob):
-    """Yield (kind, payload) for each chunk after the signature.
+def check_signature(blob):
+    if len(blob) < len(PNG_SIGNATURE):
+        die("file is shorter than the PNG signature")
+    if blob[: len(PNG_SIGNATURE)] != PNG_SIGNATURE:
+        die("file does not start with the PNG signature")
 
-    Raises ValueError on any structural problem: a truncated header,
-    a length that runs past the end of the file, or a CRC mismatch.
+
+def check_chunks(blob):
+    """Walk every chunk, checking CRCs and the required chunk order.
+
+    Returns the (width, height) read from the IHDR chunk.
     """
-    pos = len(PNG_MAGIC)
-    end = len(blob)
-    while pos < end:
-        if pos + 8 > end:
-            raise ValueError("truncated chunk header at byte %d" % pos)
-        (length,) = struct.unpack(">I", blob[pos:pos + 4])
-        kind = blob[pos + 4:pos + 8]
-        payload_start = pos + 8
-        payload_end = payload_start + length
-        crc_end = payload_end + 4
-        if crc_end > end:
-            raise ValueError("chunk %r overruns the file" % kind)
-        payload = blob[payload_start:payload_end]
-        (stored_crc,) = struct.unpack(">I", blob[payload_end:crc_end])
-        actual_crc = binascii.crc32(kind + payload) & 0xFFFFFFFF
-        if stored_crc != actual_crc:
-            raise ValueError("CRC mismatch in chunk %r" % kind)
-        yield kind, payload
-        pos = crc_end
-    if pos != end:
-        raise ValueError("trailing bytes after the final chunk")
-
-
-def inspect(blob):
-    """Return (width, height) if blob is an acceptable PNG, else raise."""
-    if len(blob) > SIZE_LIMIT:
-        raise ValueError("file is %d bytes, over the 1 MiB limit" % len(blob))
-    if not blob.startswith(PNG_MAGIC):
-        raise ValueError("missing PNG signature")
-    kinds = []
+    pos = len(PNG_SIGNATURE)
+    first = True
     width = height = None
-    for kind, payload in read_chunks(blob):
-        kinds.append(kind)
-        if kind == b"IHDR":
-            if len(payload) != 13:
-                raise ValueError("IHDR payload is not 13 bytes")
-            width, height = struct.unpack(">II", payload[:8])
-    if not kinds or kinds[0] != b"IHDR":
-        raise ValueError("first chunk is not IHDR")
-    if kinds[-1] != b"IEND":
-        raise ValueError("last chunk is not IEND")
-    if b"IDAT" not in kinds:
-        raise ValueError("no IDAT chunk: the picture data is missing")
-    if width is None or width < 1 or height < 1:
-        raise ValueError("IHDR reports a degenerate picture size")
-    if width > SIDE_LIMIT or height > SIDE_LIMIT:
-        raise ValueError("picture is %dx%d, over the %dx%d limit"
-                         % (width, height, SIDE_LIMIT, SIDE_LIMIT))
+    saw_image_data = False
+
+    while True:
+        if pos + 8 > len(blob):
+            die("ran out of bytes while reading a chunk header")
+        (length,) = struct.unpack(">I", blob[pos : pos + 4])
+        chunk_type = blob[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > len(blob):
+            die("chunk %r claims more bytes than the file holds" % chunk_type)
+        stored_crc = struct.unpack(">I", blob[data_end : data_end + 4])[0]
+        actual_crc = binascii.crc32(chunk_type + blob[data_start:data_end])
+        actual_crc &= 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            die("CRC mismatch in chunk %r" % chunk_type)
+
+        if first:
+            if chunk_type != b"IHDR":
+                die("first chunk is not IHDR")
+            if length != 13:
+                die("IHDR chunk has an unexpected length")
+            (width, height) = struct.unpack(
+                ">II", blob[data_start : data_start + 8]
+            )
+            if width > MAX_SIDE_PIXELS or height > MAX_SIDE_PIXELS:
+                die(
+                    "image is %dx%d, larger than the %dpx limit"
+                    % (width, height, MAX_SIDE_PIXELS)
+                )
+            first = False
+
+        if chunk_type == b"IDAT":
+            saw_image_data = True
+
+        pos = data_end + 4
+
+        if chunk_type == b"IEND":
+            if pos != len(blob):
+                die("bytes found after the IEND chunk")
+            break
+
+    if not saw_image_data:
+        die("no IDAT chunk found, so there is no image data")
     return width, height
 
 
-def source_path():
-    """The bundled picture sits beside this file in the repository."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(here, "entry.png")
-
-
-def destination_path():
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    return out_dir, os.path.join(out_dir, "entry.png")
-
-
 def main():
-    src = source_path()
-    if not os.path.isfile(src):
-        return fail("bundled entry.png not found next to main.py")
-    with open(src, "rb") as handle:
-        blob = handle.read()
+    here = os.path.dirname(os.path.abspath(__file__))
+    source = os.path.join(here, SOURCE_NAME)
     try:
-        width, height = inspect(blob)
-    except ValueError as problem:
-        return fail("entry.png rejected: %s" % problem)
+        with open(source, "rb") as handle:
+            blob = handle.read()
+    except OSError as exc:
+        die("cannot read %s: %s" % (SOURCE_NAME, exc))
 
-    out_dir, dst = destination_path()
+    if len(blob) > MAX_TOTAL_BYTES:
+        die("file is %d bytes, over the 1 MiB limit" % len(blob))
+    check_signature(blob)
+    width, height = check_chunks(blob)
+
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     try:
         os.makedirs(out_dir, exist_ok=True)
-        with open(dst, "wb") as handle:
+        destination = os.path.join(out_dir, SOURCE_NAME)
+        with open(destination, "wb") as handle:
             handle.write(blob)
-    except OSError as problem:
-        return fail("could not write %s: %s" % (dst, problem))
+    except OSError as exc:
+        die("cannot write output: %s" % exc)
 
-    # Read the copy back: the grader must receive the identical bytes.
-    with open(dst, "rb") as handle:
-        written = handle.read()
-    if written != blob:
-        return fail("written copy differs from the bundled picture")
-    print("main.py: entry.png verified (%dx%d, %d bytes) and copied to %s"
-          % (width, height, len(blob), dst))
+    print(
+        "ok: entry.png %dx%d, %d bytes copied to %s"
+        % (width, height, len(blob), destination)
+    )
     return 0
 
 
